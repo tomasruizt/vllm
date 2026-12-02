@@ -387,6 +387,7 @@ steps:
   - vllm/v1/attention/backends/short_conv_attn.py
   - vllm/model_executor/layers/mamba/checkpoint.py
   - tests/models/qwen4_exp/
+  - tests/v1/e2e/spec_decode/eagle/test_aux_hidden_states.py
   commands:
     - >-
       pytest -v -s
@@ -394,6 +395,7 @@ steps:
       models/qwen4_exp/test_qsa_prepare.py
       models/qwen4_exp/test_qsa_reference.py
     - pytest -v -s models/qwen4_exp/test_ple.py
+    - pytest -v -s v1/e2e/spec_decode/eagle/test_aux_hidden_states.py -k qwen4_exp
   mirror:
     amd:
       automatic_shard: true

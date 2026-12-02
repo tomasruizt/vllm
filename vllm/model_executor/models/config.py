@@ -1377,6 +1377,7 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
             "dspark",
             "ngram",
             "ngram_gpu",
+            "extract_hidden_states",
         }:
             raise NotImplementedError(
                 "Qwen4Exp speculative decoding supports native MTP, DFlash, "

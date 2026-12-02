@@ -81,49 +81,6 @@ def _make_vllm_config(
     )
 
 
-@pytest.mark.parametrize("wrapped", [False, True])
-def test_nvidia_qwen4_exp_selects_aux_capture_layers(tmp_path, wrapped: bool) -> None:
-    """Select the decoder layers whose incoming HC state feeds a drafter."""
-    _write_tiny_qwen4_exp_config(tmp_path, wrapped=wrapped)
-    vllm_config = _make_vllm_config(str(tmp_path), wrapped=wrapped)
-
-    with set_current_vllm_config(vllm_config):
-        init_distributed_environment(
-            world_size=1,
-            rank=0,
-            distributed_init_method=f"file://{tmp_path / 'dist'}",
-            backend="gloo",
-        )
-        try:
-            initialize_model_parallel(backend="gloo")
-            with torch.device("meta"):
-                model = (
-                    Qwen4ExpForConditionalGeneration(vllm_config=vllm_config)
-                    if wrapped
-                    else Qwen4ExpForCausalLM(vllm_config=vllm_config)
-                )
-            model.set_aux_hidden_state_layers((4, 2, 1, 0))
-            decoder = model.language_model.model if wrapped else model.model
-            assert decoder.aux_hidden_state_layers == (0, 1, 2, 4)
-            assert [layer.capture_aux_hidden_state for layer in decoder.layers] == [
-                False,
-                True,
-                True,
-                False,
-            ]
-            with pytest.raises(ValueError, match="valid layer indices"):
-                model.set_aux_hidden_state_layers((5,))
-            # A captured state is the incoming multi-stream state averaged over
-            # its HC streams, at native width.
-            streams = torch.randn(3, 2, 128)
-            captured = decoder.layers[1]._hc_stream_mean(
-                streams.flatten(-2), torch.arange(3)
-            )
-            torch.testing.assert_close(captured, streams.mean(dim=1))
-        finally:
-            cleanup_dist_env_and_memory()
-
-
 def _check_pp_aux_slots(rank: int, model_path: str, port: int, wrapped: bool) -> None:
     vllm_config = _make_vllm_config(model_path, pp_size=2, wrapped=wrapped)
     with set_current_vllm_config(vllm_config):
@@ -142,6 +99,8 @@ def _check_pp_aux_slots(rank: int, model_path: str, port: int, wrapped: bool) ->
                     if wrapped
                     else Qwen4ExpForCausalLM(vllm_config=vllm_config)
                 )
+            with pytest.raises(ValueError, match="valid layer indices"):
+                model.set_aux_hidden_state_layers((5,))
             model.set_aux_hidden_state_layers((0, 2, 3, 4))
             reserve_aux_intermediate_tensor_slots(model)
             inner = model.language_model.model if wrapped else model.model
