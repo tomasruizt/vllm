@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inference-only Qwen4Exp model."""
 
-from bisect import bisect_left
 from collections.abc import Iterable
 from itertools import islice
 
@@ -554,43 +553,14 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
         else:
             self._mtp_hidden_buffer = None
 
-    def _cache_aux_pp_layout(self) -> None:
-        from vllm.distributed.parallel_state import model_parallel_is_initialized
-
-        if not model_parallel_is_initialized():
-            return
-        pp = get_pp_group()
-        if pp.world_size < 2 or pp.is_first_rank:
-            return
-        # Qwen4Exp captures aux layer L (the output of layer L - 1) on the
-        # stage owning layer L.
-        self._aux_slot_base_cached = bisect_left(
-            self.aux_hidden_state_layers, self.start_layer
-        )
-
-    def aux_hidden_state_slot_keys(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
-        pp = get_pp_group()
-        if pp.world_size < 2:
-            return (), ()
-        base = self._aux_slot_base_cached
-        end = (
-            base
-            if pp.is_last_rank
-            else bisect_left(self.aux_hidden_state_layers, self.end_layer)
-        )
-        key = self.AUX_HIDDEN_STATE_KEY
-        return (
-            tuple(f"{key}{i}" for i in range(base)),
-            tuple(f"{key}{i}" for i in range(base, end)),
-        )
-
     def _set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         if any(layer < 0 or layer > self.config.num_hidden_layers for layer in layers):
             raise ValueError("Qwen4Exp auxiliary layers must be valid layer indices")
         super()._set_aux_hidden_state_layers(layers)
         for layer_idx in range(self.start_layer, self.end_layer):
             self.layers[layer_idx].capture_aux_hidden_state = (
-                layer_idx > 0 and layer_idx in self.aux_hidden_state_layers
+                layer_idx >= max(self._aux_first_local_layer, 1)
+                and layer_idx in self.aux_hidden_state_layers
             )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -681,7 +651,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                 query_start_loc=query_start_loc,
                 ngram_context=ngram_context,
             )
-            if layer_idx > 0 and layer_idx in self.aux_hidden_state_layers:
+            if layer.capture_aux_hidden_state:
                 hidden_states, block_output, injection, aux_hidden_state = layer_output
                 aux_hidden_states.append(aux_hidden_state)
             else:
@@ -718,6 +688,11 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
             if last_layer is not None and block_output is not None:
                 hidden_states = last_layer.mlp_hyper_connection.combine(
                     hidden_states, block_output, injection
+                )
+            if self.end_layer in self.aux_hidden_state_layers:
+                assert last_layer is not None
+                aux_hidden_states.append(
+                    last_layer._hc_stream_mean(hidden_states, positions)
                 )
             return IntermediateTensors(
                 {

@@ -28,7 +28,6 @@ from vllm.models.qwen4_exp.nvidia.model import (
     Qwen4ExpForCausalLM,
     Qwen4ExpForConditionalGeneration,
 )
-from vllm.sequence import IntermediateTensors
 from vllm.utils.network_utils import get_open_port
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
     reserve_aux_intermediate_tensor_slots,
@@ -107,43 +106,35 @@ def _check_pp_aux_slots(rank: int, model_path: str, port: int, wrapped: bool) ->
             assert (inner.start_layer, inner.end_layer) == (
                 (0, 2) if rank == 0 else (2, 4)
             )
+            # Aux layer 2 sits on the boundary: rank 0 takes it from the
+            # state it sends.
+            sent_keys = ("aux_hidden_states_0", "aux_hidden_states_1")
             upstream_keys, local_keys = inner.aux_hidden_state_slot_keys()
-            assert upstream_keys == (() if rank == 0 else ("aux_hidden_states_0",))
-            assert local_keys == (("aux_hidden_states_0",) if rank == 0 else ())
+            assert upstream_keys == (() if rank == 0 else sent_keys)
+            assert local_keys == (sent_keys if rank == 0 else ())
             slots = model.make_empty_intermediate_tensors(
                 1, torch.float32, torch.device("cpu")
             )
-            expected_keys = {"hidden_states"}
-            if rank == 1:
-                expected_keys.add("aux_hidden_states_0")
-            assert set(slots.tensors) == expected_keys
+            assert set(slots.tensors) == {"hidden_states", *upstream_keys}
+            local_layers = inner.layers[inner.start_layer : inner.end_layer]
+            capture = [layer.capture_aux_hidden_state for layer in local_layers]
+            assert capture == ([False, False] if rank == 0 else [False, True])
             if rank == 0:
-                assert not inner.layers[0].capture_aux_hidden_state
-                assert not inner.layers[1].capture_aux_hidden_state
-                # The first slot accepts a native-width embedding-shaped tensor.
-                packed = inner.pack_local_aux_hidden_states([torch.ones(1, 128)])
-                assert set(packed) == {"aux_hidden_states_0"}
-                torch.distributed.send(packed["aux_hidden_states_0"], dst=1)
+                local = [torch.full((1, 128), value) for value in (1.0, 2.0)]
+                packed = inner.pack_local_aux_hidden_states(local)
+                assert tuple(packed) == sent_keys
+                for key in sent_keys:
+                    torch.distributed.send(packed[key], dst=1)
             else:
-                assert inner.layers[2].capture_aux_hidden_state
-                assert inner.layers[3].capture_aux_hidden_state
-                received = torch.empty(1, 128)
-                torch.distributed.recv(received, src=0)
-                incoming = IntermediateTensors(
-                    {
-                        "hidden_states": torch.zeros(1, 256),
-                        "aux_hidden_states_0": received,
-                    }
-                )
-                local = [torch.full((1, 128), value) for value in (2.0, 3.0, 4.0)]
-                assert set(inner.pack_local_aux_hidden_states(local)) == {
-                    "aux_hidden_states_1",
+                received = [torch.empty(1, 128) for _ in sent_keys]
+                for tensor in received:
+                    torch.distributed.recv(tensor, src=0)
+                local = [torch.full((1, 128), value) for value in (3.0, 4.0)]
+                assert tuple(inner.pack_local_aux_hidden_states(local)) == (
                     "aux_hidden_states_2",
                     "aux_hidden_states_3",
-                }
-                for index, state in enumerate(
-                    [incoming[key] for key in upstream_keys] + local, start=1
-                ):
+                )
+                for index, state in enumerate(received + local, start=1):
                     torch.testing.assert_close(
                         state, torch.full((1, 128), float(index))
                     )
