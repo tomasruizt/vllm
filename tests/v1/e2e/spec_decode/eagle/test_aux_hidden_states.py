@@ -9,9 +9,10 @@ several residual streams (hyper-connections) hand over their mean.
 
 import pytest
 import torch
-from transformers import AutoModelForCausalLM, PreTrainedModel
+from transformers import AutoConfig, AutoModelForCausalLM, PreTrainedModel
 
 from vllm import SamplingParams
+from vllm.config import ModelConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.example_hidden_states_connector import (  # noqa: E501
     load_hidden_states,
 )
@@ -25,8 +26,12 @@ PROMPT = "The capital of France is Paris, and the capital of Spain is"
     [
         pytest.param("Qwen/Qwen3-0.6B", {}, id="qwen3"),
         pytest.param(
-            "inference-optimization/Qwen3.8-Flash-Next-0.2B-A0.2B-MTP",
-            {"language_model_only": True},
+            "trl-internal-testing/tiny-Qwen4ExpForConditionalGeneration",
+            {
+                "language_model_only": True,
+                # vLLM's QSA top-k needs k >= 512, i.e. all blocks of the prompt.
+                "hf_overrides": {"text_config": {"indexer_budget": 2048}},
+            },
             id="qwen4_exp",
             marks=pytest.mark.skipif(
                 not current_platform.is_cuda(), reason="NVIDIA Qwen4Exp"
@@ -37,7 +42,11 @@ PROMPT = "The capital of France is Paris, and the capital of Spain is"
 def test_aux_hidden_states_match_transformers(
     vllm_runner, tmp_path, model: str, engine_kwargs: dict
 ) -> None:
-    hf_model = AutoModelForCausalLM.from_pretrained(model, dtype=torch.bfloat16)
+    config = AutoConfig.from_pretrained(model)
+    ModelConfig._apply_dict_overrides(config, engine_kwargs.get("hf_overrides", {}))
+    hf_model = AutoModelForCausalLM.from_pretrained(
+        model, config=config, dtype=torch.bfloat16
+    )
     num_layers = hf_model.config.num_hidden_layers
     aux_layers = list(range(num_layers + 1))
     with vllm_runner(
