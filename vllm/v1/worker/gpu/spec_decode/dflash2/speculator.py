@@ -10,6 +10,10 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.triton_utils import tl, triton
 from vllm.v1.watermarking.spec_decode import DraftWatermarker
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax, spec_step_seed
+from vllm.v1.worker.gpu.sample.watermark import (
+    shift_context,
+    watermarked_candidate_index,
+)
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.draft_logits import (
     DraftLogitsCache,
@@ -27,6 +31,7 @@ def _selector_walk_kernel(
     seeds_ptr,
     tokens_ptr,
     realized_scores_ptr,
+    watermark,  # DraftWatermarkState, or None
     num_steps: tl.constexpr,
     top_k: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -69,6 +74,10 @@ def _selector_walk_kernel(
             IS_DRAFTING=True,
             USE_FP64=USE_FP64,
         )
+        if watermark is not None:
+            index = watermarked_candidate_index(
+                index, scores, candidates, mask, temperature, row, step, watermark
+            )
 
         tl.store(
             realized_scores_ptr + candidate_base + offsets,
@@ -78,6 +87,8 @@ def _selector_walk_kernel(
         token = tl.load(candidate_ptr + candidate_base + index, mask=valid, other=0)
         tl.store(tokens_ptr + flat, token, mask=valid)
         previous = index
+        if watermark is not None:
+            shift_context(watermark, row, token)
 
 
 @triton.jit
@@ -145,35 +156,28 @@ class CandidateSampler:
         candidate_ids = candidate_ids.contiguous()
         sample_pos = sample_pos.contiguous()
         idx_mapping = idx_mapping.contiguous()
+        watermark = None
         if draft_logits is not None and draft_watermarker is not None:
-            draft_watermarker.sample_candidates(
-                candidate_ids,
-                scores.contiguous(),
-                idx_mapping,
-                temperature,
-                seeds,
-                sample_pos,
-                draft_tokens,
-                self.scores,
-                use_fp64=use_fp64,
+            watermark = draft_watermarker.candidate_walk_state(
+                idx_mapping, temperature, num_reqs
             )
-        else:
-            _selector_walk_kernel[(num_reqs,)](
-                scores.contiguous(),
-                candidate_ids,
-                sample_pos,
-                idx_mapping,
-                temperature,
-                seeds,
-                draft_tokens,
-                self.scores,
-                num_steps=self.num_steps,
-                top_k=self.top_k,
-                BLOCK_K=triton.next_power_of_2(self.top_k),
-                SAMPLE_PROBABILISTIC=draft_logits is not None,
-                USE_FP64=use_fp64,
-                num_warps=1,
-            )
+        _selector_walk_kernel[(num_reqs,)](
+            scores.contiguous(),
+            candidate_ids,
+            sample_pos,
+            idx_mapping,
+            temperature,
+            seeds,
+            draft_tokens,
+            self.scores,
+            watermark,
+            num_steps=self.num_steps,
+            top_k=self.top_k,
+            BLOCK_K=triton.next_power_of_2(self.top_k),
+            SAMPLE_PROBABILISTIC=draft_logits is not None,
+            USE_FP64=use_fp64,
+            num_warps=1 if watermark is None else 4,
+        )
 
         if draft_logits is not None:
             self._cache_draft_logits(

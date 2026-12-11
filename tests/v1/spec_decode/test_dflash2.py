@@ -19,7 +19,11 @@ from vllm.v1.watermarking.gumbel import GumbelWatermarker
 from vllm.v1.watermarking.spec_decode import DraftWatermarker
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
-from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
+from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import (
+    CandidateSampler,
+    DFlash2Speculator,
+)
+from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 
 
 @pytest.mark.parametrize("block_size", [5, 8])
@@ -1005,8 +1009,12 @@ def test_top_k_tokens_stay_in_the_processor_vocabulary(default_vllm_config):
 
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
 @pytest.mark.parametrize("deduplicate_contexts", ["none", "single_turn", "all"])
-def test_dflash2_candidate_walk_matches_dense_step_loop_on_cuda(deduplicate_contexts):
-    """Fused candidate walk vs `DraftWatermarker.sample` on dense -inf-padded rows."""
+# Key 2**32 + 1 splits into two Philox key words equal to 1.
+@pytest.mark.parametrize("key", [42, 2**32 + 1])
+def test_dflash2_candidate_walk_matches_dense_step_loop_on_cuda(
+    deduplicate_contexts, key
+):
+    """Watermarked candidate walk vs `DraftWatermarker.sample` on dense rows."""
     num_reqs, num_steps, top_k, vocab_size, max_num_reqs = 4, 4, 5, 8, 6
     generator = torch.Generator().manual_seed(0)
     candidate_ids = torch.stack(
@@ -1032,7 +1040,7 @@ def test_dflash2_candidate_walk_matches_dense_step_loop_on_cuda(deduplicate_cont
 
     def draft_watermarker():
         watermarker = DraftWatermarker(
-            GumbelWatermarker(key=42, context_width=2),
+            GumbelWatermarker(key=key, context_width=2),
             max_num_reqs=max_num_reqs,
             device=torch.device("cuda"),
             num_speculative_steps=num_steps,
@@ -1048,19 +1056,35 @@ def test_dflash2_candidate_walk_matches_dense_step_loop_on_cuda(deduplicate_cont
         )
         return watermarker
 
+    def walk(watermarker: DraftWatermarker | None):
+        sampler = CandidateSampler(max_num_reqs, num_steps, top_k, "cuda")
+        draft_logits = DraftLogitsCache(
+            max_num_reqs,
+            num_steps,
+            vocab_size,
+            dtype=torch.float32,
+            fill=0.0,
+            device="cuda",
+        )
+        draft_tokens = torch.zeros(max_num_reqs, num_steps, dtype=torch.int64).cuda()
+        sampler.sample(
+            candidate_ids,
+            scores,
+            num_reqs,
+            sample_pos,
+            idx_mapping,
+            temperature,
+            seeds,
+            draft_tokens,
+            draft_logits,
+            use_fp64=False,
+            draft_watermarker=watermarker,
+        )
+        return draft_tokens, sampler.scores
+
     fused = draft_watermarker()
-    draft_tokens = torch.zeros(max_num_reqs, num_steps, dtype=torch.int64).cuda()
-    realized = torch.zeros(max_num_reqs, num_steps, top_k).cuda()
-    fused.sample_candidates(
-        candidate_ids,
-        scores,
-        idx_mapping,
-        temperature,
-        seeds,
-        sample_pos,
-        draft_tokens,
-        realized,
-    )
+    draft_tokens, realized = walk(fused)
+    plain_tokens, plain_realized = walk(None)
 
     reference = draft_watermarker()
     logits_cache = torch.zeros(max_num_reqs, num_steps, vocab_size).cuda()
@@ -1098,3 +1122,7 @@ def test_dflash2_candidate_walk_matches_dense_step_loop_on_cuda(deduplicate_cont
         ),
     ):
         torch.testing.assert_close(actual[valid], expected[valid], rtol=0, atol=0)
+
+    # Rows 1 (greedy) and 2 (opted out) are never watermarked: same as main.
+    for actual, expected in ((draft_tokens, plain_tokens), (realized, plain_realized)):
+        torch.testing.assert_close(actual[1:3], expected[1:3], rtol=0, atol=0)

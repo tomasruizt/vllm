@@ -118,24 +118,16 @@ class GumbelWatermarker(Watermarker):
         assert random_sampler.logits_cache_col is not None
         return draft_philox_gumbel_sample(
             logits,
-            state.contexts,
+            state,
             self.prf.key,
             num_steps=num_steps,
             expanded_idx_mapping=random_sampler.expanded_idx_mapping,
             temperatures=random_sampler.temperatures,
             seeds=random_sampler.seeds,
             positions=random_sampler.positions,
-            enabled=state.enabled,
             logits_cache=random_sampler.logits_cache,
             logits_cache_col=random_sampler.logits_cache_col,
             use_fp64=random_sampler.use_fp64,
-            prior_contexts=state.prior_contexts,
-            all_token_ids=state.all_token_ids,
-            prompt_lens=state.prompt_lens,
-            total_lens=state.total_lens,
-            deduplicate=state.deduplicate_contexts != "none",
-            max_history=state.deduplicate_contexts_max_history,
-            include_prompt=state.deduplicate_contexts == "all",
         )
 
 

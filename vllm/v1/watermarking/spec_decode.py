@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+
 import torch
 
 from vllm.config.watermarking import WatermarkConfig, WatermarkContextScope
@@ -14,7 +15,8 @@ from vllm.v1.watermarking.watermarker import (
     Watermarker,
 )
 from vllm.v1.worker.gpu.sample.watermark import (
-    draft_philox_candidate_sample,
+    DraftWatermarkState,
+    draft_watermark_state,
     draft_watermarking_mask,
 )
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
@@ -51,6 +53,10 @@ class DraftWatermarker:
             prompt_lens=torch.zeros(max_num_reqs, dtype=torch.int32, device=device),
             deduplicate_contexts=deduplicate_contexts,
             deduplicate_contexts_max_history=deduplicate_contexts_max_history,
+        )
+        self._walk_steps = torch.arange(num_speculative_steps, device=device)
+        self._walk_skip_mask = torch.empty(
+            max_num_reqs, dtype=torch.bool, device=device
         )
 
     def prepare(
@@ -230,39 +236,20 @@ class DraftWatermarker:
             )
         return sampled.view(-1)
 
-    def sample_candidates(
-        self,
-        candidate_ids: torch.Tensor,
-        scores: torch.Tensor,
-        idx_mapping: torch.Tensor,
-        temperature: torch.Tensor,
-        seed: torch.Tensor,
-        sample_pos: torch.Tensor,
-        draft_tokens: torch.Tensor,
-        realized_scores: torch.Tensor,
-        use_fp64: bool = False,
-    ) -> None:
-        state = self.state
-        draft_philox_candidate_sample(
-            scores,
-            candidate_ids,
-            state.contexts,
+    def candidate_walk_state(
+        self, idx_mapping: torch.Tensor, temperatures: torch.Tensor, num_reqs: int
+    ) -> DraftWatermarkState:
+        """The watermark argument of DFlash2's candidate walk kernel."""
+        num_steps = self.num_speculative_steps
+        req_indices = idx_mapping[: num_reqs * num_steps : num_steps].contiguous()
+        return draft_watermark_state(
+            self.state,
             _philox_key(self.watermarker),
-            expanded_idx_mapping=idx_mapping,
-            temperatures=temperature,
-            seeds=seed,
-            positions=sample_pos - 1,
-            enabled=state.enabled,
-            draft_tokens=draft_tokens,
-            realized_scores=realized_scores,
-            use_fp64=use_fp64,
-            prior_contexts=state.prior_contexts,
-            all_token_ids=state.all_token_ids,
-            prompt_lens=state.prompt_lens,
-            total_lens=state.total_lens,
-            deduplicate=state.deduplicate_contexts != "none",
-            max_history=state.deduplicate_contexts_max_history,
-            include_prompt=state.deduplicate_contexts == "all",
+            req_indices,
+            self._walk_steps,
+            0,
+            temperatures,
+            self._walk_skip_mask,
         )
 
 
