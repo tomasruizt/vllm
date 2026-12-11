@@ -1005,7 +1005,11 @@ def test_top_k_tokens_stay_in_the_processor_vocabulary(default_vllm_config):
 
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
 @pytest.mark.parametrize("deduplicate_contexts", ["none", "single_turn", "all"])
-def test_dflash2_candidate_walk_matches_dense_step_loop_on_cuda(deduplicate_contexts):
+# Key 2**32 + 1 splits into two Philox key words equal to 1.
+@pytest.mark.parametrize("key", [42, 2**32 + 1])
+def test_dflash2_candidate_walk_matches_dense_step_loop_on_cuda(
+    deduplicate_contexts, key
+):
     """Fused candidate walk vs `DraftWatermarker.sample` on dense -inf-padded rows."""
     num_reqs, num_steps, top_k, vocab_size, max_num_reqs = 4, 4, 5, 8, 6
     generator = torch.Generator().manual_seed(0)
@@ -1032,7 +1036,7 @@ def test_dflash2_candidate_walk_matches_dense_step_loop_on_cuda(deduplicate_cont
 
     def draft_watermarker():
         watermarker = DraftWatermarker(
-            GumbelWatermarker(key=42, context_width=2),
+            GumbelWatermarker(key=key, context_width=2),
             max_num_reqs=max_num_reqs,
             device=torch.device("cuda"),
             num_speculative_steps=num_steps,

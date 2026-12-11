@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from typing import Any, NamedTuple
+
 import torch
 
 from vllm.triton_utils import HAS_TRITON, tl, triton
@@ -25,6 +27,7 @@ from vllm.v1.watermarking.prfs.philox import (
 from vllm.v1.watermarking.prfs.philox import (
     _UINT32_MASK as _UINT32_MASK_VALUE,
 )
+from vllm.v1.watermarking.watermarker import DraftContextState
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax, spec_step_seed
 
 if HAS_TRITON:
@@ -882,68 +885,121 @@ def philox_gumbel_sample(
     return local_argmax.gather(dim=-1, index=max_block_index).view(-1)
 
 
+class DraftWatermarkState(NamedTuple):
+    """Draft watermarking state, passed to a Triton kernel as one argument.
+
+    Row `row` drafts for request `req_indices[row]` at draft step
+    `steps[row * steps_stride]`. Upper-case fields are `tl.constexpr`.
+    """
+
+    req_indices: torch.Tensor
+    steps: torch.Tensor
+    steps_stride: int
+    temperatures: torch.Tensor
+    skip_mask: torch.Tensor
+    contexts: torch.Tensor
+    context_stride: int
+    enabled: torch.Tensor
+    all_token_ids: torch.Tensor | None
+    all_token_ids_stride: int
+    prompt_lens: torch.Tensor
+    total_lens: torch.Tensor | None
+    prior_contexts: torch.Tensor
+    prior_contexts_stride_0: int
+    prior_contexts_stride_1: int
+    key_0: int
+    key_1: int
+    CONTEXT_WIDTH: Any
+    CONTEXT_BLOCK: Any
+    NUM_SPECULATIVE_STEPS: Any
+    MAX_HISTORY: Any
+    INCLUDE_PROMPT: Any
+    DEDUPLICATE: Any
+
+
+def _draft_watermark_state(
+    state: DraftContextState,
+    key: int,
+    req_indices: torch.Tensor,
+    steps: torch.Tensor,
+    steps_stride: int,
+    temperatures: torch.Tensor,
+    skip_mask: torch.Tensor,
+) -> DraftWatermarkState:
+    deduplicate = state.deduplicate_contexts != "none"
+    assert not deduplicate or (
+        state.all_token_ids is not None and state.total_lens is not None
+    ), "context deduplication requires all_token_ids and total_lens"
+    assert state.contexts.stride(-1) == 1
+    all_token_ids = state.all_token_ids
+    context_width = state.contexts.shape[-1]
+    return DraftWatermarkState(
+        req_indices=req_indices,
+        steps=steps,
+        steps_stride=steps_stride,
+        temperatures=temperatures,
+        skip_mask=skip_mask,
+        contexts=state.contexts,
+        context_stride=state.contexts.stride(0),
+        enabled=state.enabled,
+        all_token_ids=all_token_ids,
+        all_token_ids_stride=0 if all_token_ids is None else all_token_ids.stride(0),
+        prompt_lens=state.prompt_lens,
+        total_lens=state.total_lens,
+        prior_contexts=state.prior_contexts,
+        prior_contexts_stride_0=state.prior_contexts.stride(0),
+        prior_contexts_stride_1=state.prior_contexts.stride(1),
+        key_0=key & _UINT32_MASK_VALUE,
+        key_1=key >> 32,
+        CONTEXT_WIDTH=tl.constexpr(context_width),
+        CONTEXT_BLOCK=tl.constexpr(triton.next_power_of_2(context_width)),
+        NUM_SPECULATIVE_STEPS=tl.constexpr(state.prior_contexts.shape[1]),
+        MAX_HISTORY=tl.constexpr(state.deduplicate_contexts_max_history or 0),
+        INCLUDE_PROMPT=tl.constexpr(state.deduplicate_contexts == "all"),
+        DEDUPLICATE=tl.constexpr(deduplicate),
+    )
+
+
 @triton.jit
-def _draft_skip_mask(
-    row,
-    contexts_ptr,
-    context_stride,
-    skip_mask_ptr,
-    req_indices_ptr,
-    steps_ptr,
-    steps_stride,
-    temp_ptr,
-    enabled_ptr,
-    all_token_ids_ptr,
-    all_token_ids_stride,
-    prompt_lens_ptr,
-    total_lens_ptr,
-    prior_contexts_ptr,
-    prior_contexts_stride_0,
-    prior_contexts_stride_1,
-    CONTEXT_WIDTH: tl.constexpr,
-    NUM_SPECULATIVE_STEPS: tl.constexpr,
-    MAX_HISTORY: tl.constexpr,
-    INCLUDE_PROMPT: tl.constexpr,
-    DEDUPLICATE: tl.constexpr,
-    BLOCKS_POW2: tl.constexpr,
-):
-    """Store and return whether draft row `row` skips watermarking at its step."""
-    req_idx = tl.load(req_indices_ptr + row).to(tl.int64)
-    temperature = tl.load(temp_ptr + req_idx, mask=req_idx >= 0, other=0.0)
-    active = tl.load(enabled_ptr + row) & (temperature != 0)
-    context_offsets = tl.arange(0, BLOCKS_POW2)
+def _draft_skip_mask(row, wm, step_offset):
+    """Store and return whether draft row `row` skips watermarking at its step.
+    The step is read at `wm.steps + step_offset`."""
+    req_idx = tl.load(wm.req_indices + row).to(tl.int64)
+    temperature = tl.load(wm.temperatures + req_idx, mask=req_idx >= 0, other=0.0)
+    active = tl.load(wm.enabled + row) & (temperature != 0)
+    context_offsets = tl.arange(0, wm.CONTEXT_BLOCK)
     context = tl.load(
-        contexts_ptr + row * context_stride + context_offsets,
-        mask=context_offsets < CONTEXT_WIDTH,
+        wm.contexts + row * wm.context_stride + context_offsets,
+        mask=context_offsets < wm.CONTEXT_WIDTH,
         other=0,
     )
     active &= tl.min(context, axis=0) >= 0
-    if DEDUPLICATE:
+    if wm.DEDUPLICATE:
         # The dedup kernel body runs in place on the skip mask buffer.
-        tl.store(skip_mask_ptr + row, active)
+        tl.store(wm.skip_mask + row, active)
         tl.debug_barrier()
         _repeated_context_mask_kernel(
-            skip_mask_ptr,
-            all_token_ids_ptr,
-            all_token_ids_stride,
-            req_indices_ptr,
-            prompt_lens_ptr,
-            total_lens_ptr,
-            steps_ptr,
-            steps_stride,
-            contexts_ptr,
-            context_stride,
+            wm.skip_mask,
+            wm.all_token_ids,
+            wm.all_token_ids_stride,
+            wm.req_indices,
+            wm.prompt_lens,
+            wm.total_lens,
+            wm.steps + step_offset,
+            wm.steps_stride,
+            wm.contexts,
+            wm.context_stride,
             None,
-            prior_contexts_ptr,
-            prior_contexts_stride_0,
-            prior_contexts_stride_1,
-            steps_ptr,
-            steps_stride,
-            skip_mask_ptr,
-            CONTEXT_WIDTH=CONTEXT_WIDTH,
-            NUM_SPECULATIVE_STEPS=NUM_SPECULATIVE_STEPS,
-            MAX_HISTORY=MAX_HISTORY,
-            INCLUDE_PROMPT=INCLUDE_PROMPT,
+            wm.prior_contexts,
+            wm.prior_contexts_stride_0,
+            wm.prior_contexts_stride_1,
+            wm.steps + step_offset,
+            wm.steps_stride,
+            wm.skip_mask,
+            CONTEXT_WIDTH=wm.CONTEXT_WIDTH,
+            NUM_SPECULATIVE_STEPS=wm.NUM_SPECULATIVE_STEPS,
+            MAX_HISTORY=wm.MAX_HISTORY,
+            INCLUDE_PROMPT=wm.INCLUDE_PROMPT,
             SKIP_PARTIAL_CONTEXT=False,
             HAS_HISTORY_OFFSETS=True,
             SPECULATIVE_CONTEXTS=False,
@@ -951,9 +1007,9 @@ def _draft_skip_mask(
             BLOCK=512,
         )
         tl.debug_barrier()
-        active = tl.load(skip_mask_ptr + row)
+        active = tl.load(wm.skip_mask + row)
     skip = active == 0
-    tl.store(skip_mask_ptr + row, skip)
+    tl.store(wm.skip_mask + row, skip)
     return skip
 
 
@@ -965,32 +1021,13 @@ def _draft_step_kernel(
     local_argmax_ptr,
     local_max_ptr,
     num_blocks,
-    contexts_ptr,
-    context_stride,
-    skip_mask_ptr,
-    next_req_indices_ptr,
-    next_steps_ptr,
-    temp_ptr,
-    enabled_ptr,
-    all_token_ids_ptr,
-    all_token_ids_stride,
-    prompt_lens_ptr,
-    total_lens_ptr,
-    prior_contexts_ptr,
-    prior_contexts_stride_0,
-    prior_contexts_stride_1,
-    CONTEXT_WIDTH: tl.constexpr,
-    NUM_SPECULATIVE_STEPS: tl.constexpr,
-    MAX_HISTORY: tl.constexpr,
-    INCLUDE_PROMPT: tl.constexpr,
-    DEDUPLICATE: tl.constexpr,
+    next_wm,
     SAMPLE: tl.constexpr,
     PREPARE_NEXT: tl.constexpr,
     BLOCKS_POW2: tl.constexpr,
 ):
     """Finish draft step `step` (if SAMPLE) and build the next step's skip mask."""
     row = tl.program_id(0).to(tl.int64)
-    contexts_row_ptr = contexts_ptr + row * context_stride
     if SAMPLE:
         # Same pick as local_max.argmax(dim=-1): the first NaN, else the first max.
         blocks = tl.arange(0, BLOCKS_POW2)
@@ -1009,47 +1046,15 @@ def _draft_step_kernel(
         block = tl.where(first_nan < BLOCKS_POW2, first_nan, first_max)
         token = tl.load(local_argmax_ptr + row * num_blocks + block)
         tl.store(sampled_ptr + row * sampled_stride + step, token)
-
-        offsets = tl.arange(0, BLOCKS_POW2)
-        context = tl.load(
-            contexts_row_ptr + offsets + 1,
-            mask=offsets < CONTEXT_WIDTH - 1,
-            other=token,
-        )
-        tl.debug_barrier()
-        tl.store(contexts_row_ptr + offsets, context, mask=offsets < CONTEXT_WIDTH)
-        tl.debug_barrier()
+        _shift_context(next_wm, row, token)
 
     if PREPARE_NEXT:
-        _draft_skip_mask(
-            row,
-            contexts_ptr,
-            context_stride,
-            skip_mask_ptr,
-            next_req_indices_ptr,
-            next_steps_ptr,
-            1,
-            temp_ptr,
-            enabled_ptr,
-            all_token_ids_ptr,
-            all_token_ids_stride,
-            prompt_lens_ptr,
-            total_lens_ptr,
-            prior_contexts_ptr,
-            prior_contexts_stride_0,
-            prior_contexts_stride_1,
-            CONTEXT_WIDTH=CONTEXT_WIDTH,
-            NUM_SPECULATIVE_STEPS=NUM_SPECULATIVE_STEPS,
-            MAX_HISTORY=MAX_HISTORY,
-            INCLUDE_PROMPT=INCLUDE_PROMPT,
-            DEDUPLICATE=DEDUPLICATE,
-            BLOCKS_POW2=BLOCKS_POW2,
-        )
+        _draft_skip_mask(row, next_wm, 0)
 
 
 def draft_philox_gumbel_sample(
     logits: torch.Tensor,
-    contexts: torch.Tensor,
+    state: DraftContextState,
     key: int,
     *,
     num_steps: int,
@@ -1057,17 +1062,9 @@ def draft_philox_gumbel_sample(
     temperatures: torch.Tensor,
     seeds: torch.Tensor,
     positions: torch.Tensor,
-    enabled: torch.Tensor,
     logits_cache: torch.Tensor,
     logits_cache_col: torch.Tensor,
     use_fp64: bool,
-    prior_contexts: torch.Tensor,
-    all_token_ids: torch.Tensor | None,
-    prompt_lens: torch.Tensor,
-    total_lens: torch.Tensor | None,
-    deduplicate: bool,
-    max_history: int | None,
-    include_prompt: bool,
 ) -> torch.Tensor:
     """Sample `num_steps` draft steps flattened as (request, step), in step order.
 
@@ -1079,16 +1076,14 @@ def draft_philox_gumbel_sample(
     """
     num_rows, vocab_size = logits.shape
     num_reqs = num_rows // num_steps
-    assert logits.stride(-1) == 1 and contexts.stride(-1) == 1
+    contexts = state.contexts
+    assert logits.stride(-1) == 1
     assert logits.dtype == logits_cache.dtype, (
         "logits cache source and destination must have the same dtype"
     )
     assert logits_cache.size(-1) >= vocab_size, (
         f"draft logits cache vocab dim ({logits_cache.size(-1)}) is narrower "
         f"than the sampled logits ({vocab_size}). Cached logits would be truncated."
-    )
-    assert not deduplicate or (all_token_ids is not None and total_lens is not None), (
-        "context deduplication requires all_token_ids and total_lens"
     )
     logits = logits.view(num_reqs, num_steps, vocab_size)
     # Step-major copies, so each step reads contiguous per-request slices.
@@ -1104,9 +1099,22 @@ def draft_philox_gumbel_sample(
     )
     skip_mask = torch.empty(num_reqs, dtype=torch.bool, device=logits.device)
     sampled = logits.new_empty(num_reqs, num_steps, dtype=torch.int64)
+    wm = _draft_watermark_state(
+        state,
+        key,
+        expanded_idx_mapping[0],
+        logits_cache_col[0],
+        1,
+        temperatures,
+        skip_mask,
+    )
 
     def finish_step(step: int) -> None:
         next_step = min(step + 1, num_steps - 1)
+        next_wm = wm._replace(
+            req_indices=expanded_idx_mapping[next_step],
+            steps=logits_cache_col[next_step],
+        )
         _draft_step_kernel[(num_reqs,)](
             sampled,
             sampled.stride(0),
@@ -1114,28 +1122,10 @@ def draft_philox_gumbel_sample(
             local_argmax,
             local_max,
             num_blocks,
-            contexts,
-            contexts.stride(0),
-            skip_mask,
-            expanded_idx_mapping[next_step],
-            logits_cache_col[next_step],
-            temperatures,
-            enabled,
-            all_token_ids,
-            0 if all_token_ids is None else all_token_ids.stride(0),
-            prompt_lens,
-            total_lens,
-            prior_contexts,
-            prior_contexts.stride(0),
-            prior_contexts.stride(1),
-            CONTEXT_WIDTH=contexts.shape[-1],
-            NUM_SPECULATIVE_STEPS=prior_contexts.shape[1],
-            MAX_HISTORY=0 if max_history is None else max_history,
-            INCLUDE_PROMPT=include_prompt,
-            DEDUPLICATE=deduplicate,
+            next_wm,
             SAMPLE=step >= 0,
             PREPARE_NEXT=step + 1 < num_steps,
-            BLOCKS_POW2=triton.next_power_of_2(max(num_blocks, contexts.shape[-1])),
+            BLOCKS_POW2=triton.next_power_of_2(num_blocks),
         )
 
     finish_step(-1)
@@ -1160,8 +1150,8 @@ def draft_philox_gumbel_sample(
             logits_cache_col[step],
             logits[:, step],
             logits.stride(0),
-            key & _UINT32_MASK_VALUE,
-            key >> 32,
+            wm.key_0,
+            wm.key_1,
             vocab_size,
             CONTEXT_WIDTH=contexts.shape[-1],
             BLOCK_SIZE=block_size,
@@ -1174,54 +1164,33 @@ def draft_philox_gumbel_sample(
     return sampled.view(-1)
 
 
-@triton.jit(do_not_specialize=["key_0_value", "key_1_value"])
+@triton.jit
 def _philox_candidate_walk_kernel(
     scores_ptr,
     candidate_ptr,
     positions_ptr,
-    req_indices_ptr,
-    steps_ptr,
-    temp_ptr,
     seeds_ptr,
     tokens_ptr,
     realized_scores_ptr,
-    contexts_ptr,
-    context_stride,
-    skip_mask_ptr,
-    enabled_ptr,
-    all_token_ids_ptr,
-    all_token_ids_stride,
-    prompt_lens_ptr,
-    total_lens_ptr,
-    prior_contexts_ptr,
-    prior_contexts_stride_0,
-    prior_contexts_stride_1,
-    key_0_value,
-    key_1_value,
+    wm,
     NUM_STEPS: tl.constexpr,
     TOP_K: tl.constexpr,
     BLOCK_K: tl.constexpr,
-    CONTEXT_WIDTH: tl.constexpr,
-    CONTEXT_BLOCK: tl.constexpr,
-    NUM_SPECULATIVE_STEPS: tl.constexpr,
-    MAX_HISTORY: tl.constexpr,
-    INCLUDE_PROMPT: tl.constexpr,
-    DEDUPLICATE: tl.constexpr,
     USE_FP64: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    req_idx = tl.load(req_indices_ptr + row).to(tl.int64)
+    req_idx = tl.load(wm.req_indices + row).to(tl.int64)
     if req_idx < 0:
         return
     offsets = tl.arange(0, BLOCK_K)
     mask = offsets < TOP_K
-    temp = tl.load(temp_ptr + req_idx).to(tl.float32)
+    temp = tl.load(wm.temperatures + req_idx).to(tl.float32)
     row_temperature = tl.where(temp == 0, 1.0, temp)
     seed = tl.load(seeds_ptr + req_idx)
-    key_0 = key_0_value.to(tl.uint32)
-    key_1 = key_1_value.to(tl.uint32)
-    contexts_row_ptr = contexts_ptr + row * context_stride
-    context_offsets = tl.arange(0, CONTEXT_BLOCK)
+    # A key word equal to 1 arrives as a Python int, so cast instead of .to().
+    key_0 = tl.cast(wm.key_0, tl.uint32)
+    key_1 = tl.cast(wm.key_1, tl.uint32)
+    contexts_row_ptr = wm.contexts + row * wm.context_stride
     previous = 0
     for step in range(NUM_STEPS):
         flat = row * NUM_STEPS + step
@@ -1233,31 +1202,7 @@ def _philox_candidate_walk_kernel(
         ).to(tl.float32)
         candidates = tl.load(candidate_ptr + candidate_base + offsets, mask=mask)
         logits = tl_math.div_rn(raw_scores, row_temperature)
-        skip = _draft_skip_mask(
-            row,
-            contexts_ptr,
-            context_stride,
-            skip_mask_ptr,
-            req_indices_ptr,
-            steps_ptr + step,
-            0,
-            temp_ptr,
-            enabled_ptr,
-            all_token_ids_ptr,
-            all_token_ids_stride,
-            prompt_lens_ptr,
-            total_lens_ptr,
-            prior_contexts_ptr,
-            prior_contexts_stride_0,
-            prior_contexts_stride_1,
-            CONTEXT_WIDTH=CONTEXT_WIDTH,
-            NUM_SPECULATIVE_STEPS=NUM_SPECULATIVE_STEPS,
-            MAX_HISTORY=MAX_HISTORY,
-            INCLUDE_PROMPT=INCLUDE_PROMPT,
-            DEDUPLICATE=DEDUPLICATE,
-            BLOCKS_POW2=CONTEXT_BLOCK,
-        )
-        if skip:
+        if _draft_skip_mask(row, wm, step):
             # As the skipped-row branch of `_philox_gumbel_kernel`.
             _, index = gumbel_noised_argmax(
                 logits,
@@ -1273,7 +1218,7 @@ def _philox_candidate_walk_kernel(
             token = tl.load(candidate_ptr + candidate_base + index)
         else:
             state_0, state_1, state_2, state_3 = _philox_context_state(
-                contexts_row_ptr, key_0, key_1, CONTEXT_WIDTH
+                contexts_row_ptr, key_0, key_1, wm.CONTEXT_WIDTH
             )
             word_0, word_1, word_2, word_3 = _philox_candidate_words(
                 candidates >> 2, state_0, state_1, state_2, state_3, key_0, key_1
@@ -1301,92 +1246,69 @@ def _philox_candidate_walk_kernel(
         tl.store(realized_scores_ptr + candidate_base + offsets, raw_scores, mask=mask)
         tl.store(tokens_ptr + flat, token)
         previous = index
-
-        context = tl.load(
-            contexts_row_ptr + context_offsets + 1,
-            mask=context_offsets < CONTEXT_WIDTH - 1,
-            other=token,
-        )
-        tl.debug_barrier()
-        tl.store(
-            contexts_row_ptr + context_offsets,
-            context,
-            mask=context_offsets < CONTEXT_WIDTH,
-        )
-        tl.debug_barrier()
+        _shift_context(wm, row, token)
 
 
 def draft_philox_candidate_sample(
     scores: torch.Tensor,
     candidate_ids: torch.Tensor,
-    contexts: torch.Tensor,
+    state: DraftContextState,
     key: int,
     *,
     expanded_idx_mapping: torch.Tensor,
     temperatures: torch.Tensor,
     seeds: torch.Tensor,
     positions: torch.Tensor,
-    enabled: torch.Tensor,
     draft_tokens: torch.Tensor,
     realized_scores: torch.Tensor,
     use_fp64: bool,
-    prior_contexts: torch.Tensor,
-    all_token_ids: torch.Tensor | None,
-    prompt_lens: torch.Tensor,
-    total_lens: torch.Tensor | None,
-    deduplicate: bool,
-    max_history: int | None,
-    include_prompt: bool,
 ) -> None:
     """Walk a candidate-head draft block in step order, watermarking each step.
 
     `scores` `[R, S, K, K]` holds each step's candidate scores given the previous
     step's pick, `candidate_ids` `[R, S, K]` the candidates. Writes `draft_tokens`
     (flattened as (request, step)) and the picked score rows to `realized_scores`,
-    and advances `contexts`. Padding rows (index -1) are left untouched.
+    and advances `state.contexts`. Padding rows (index -1) are left untouched.
     """
     num_reqs, num_steps, top_k = candidate_ids.shape
     assert scores.shape == (num_reqs, num_steps, top_k, top_k)
     assert scores.is_contiguous() and candidate_ids.is_contiguous()
-    assert contexts.stride(-1) == 1
-    assert not deduplicate or (all_token_ids is not None and total_lens is not None), (
-        "context deduplication requires all_token_ids and total_lens"
+    wm = _draft_watermark_state(
+        state,
+        key,
+        req_indices=expanded_idx_mapping[
+            : num_reqs * num_steps : num_steps
+        ].contiguous(),
+        steps=torch.arange(num_steps, dtype=torch.int64, device=scores.device),
+        steps_stride=0,
+        temperatures=temperatures,
+        skip_mask=torch.empty(num_reqs, dtype=torch.bool, device=scores.device),
     )
-    req_indices = expanded_idx_mapping[: num_reqs * num_steps : num_steps].contiguous()
-    steps = torch.arange(num_steps, dtype=torch.int64, device=scores.device)
-    skip_mask = torch.empty(num_reqs, dtype=torch.bool, device=scores.device)
-    context_width = contexts.shape[-1]
     _philox_candidate_walk_kernel[(num_reqs,)](
         scores,
         candidate_ids,
         positions,
-        req_indices,
-        steps,
-        temperatures,
         seeds,
         draft_tokens,
         realized_scores,
-        contexts,
-        contexts.stride(0),
-        skip_mask,
-        enabled,
-        all_token_ids,
-        0 if all_token_ids is None else all_token_ids.stride(0),
-        prompt_lens,
-        total_lens,
-        prior_contexts,
-        prior_contexts.stride(0),
-        prior_contexts.stride(1),
-        key & _UINT32_MASK_VALUE,
-        key >> 32,
+        wm,
         NUM_STEPS=num_steps,
         TOP_K=top_k,
         BLOCK_K=triton.next_power_of_2(top_k),
-        CONTEXT_WIDTH=context_width,
-        CONTEXT_BLOCK=triton.next_power_of_2(context_width),
-        NUM_SPECULATIVE_STEPS=prior_contexts.shape[1],
-        MAX_HISTORY=0 if max_history is None else max_history,
-        INCLUDE_PROMPT=include_prompt,
-        DEDUPLICATE=deduplicate,
         USE_FP64=use_fp64,
     )
+
+
+@triton.jit
+def _shift_context(wm, row, token):
+    """Drop the oldest token of row `row`'s context and append `token`."""
+    contexts_row_ptr = wm.contexts + row * wm.context_stride
+    offsets = tl.arange(0, wm.CONTEXT_BLOCK)
+    context = tl.load(
+        contexts_row_ptr + offsets + 1,
+        mask=offsets < wm.CONTEXT_WIDTH - 1,
+        other=token,
+    )
+    tl.debug_barrier()
+    tl.store(contexts_row_ptr + offsets, context, mask=offsets < wm.CONTEXT_WIDTH)
+    tl.debug_barrier()
