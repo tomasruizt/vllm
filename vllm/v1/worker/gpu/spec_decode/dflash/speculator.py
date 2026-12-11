@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
+import os
 from typing import Any
 
 import torch
@@ -24,6 +25,7 @@ from vllm.v1.worker.gpu.cp_utils import cp_local_slot
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states.interface import ModelState
+from vllm.v1.worker.gpu.spec_decode.carry import TopKCarry, blend_carry
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import DFlashCudaGraphManager
 from vllm.v1.worker.gpu.spec_decode.dflash.utils import load_dflash_model
@@ -126,6 +128,16 @@ class DFlashSpeculator(DraftModelSpeculator):
 
         self.query_cudagraph_manager: DFlashCudaGraphManager | None = None
         self.draft_kv_cache_group_id: int = -1
+        self.topk_carry = make_dflash_carry(self, vllm_config, device)
+        # The draft block's input embeddings when it carries (fixed address for
+        # the FULL graph): the pending token and mask or carry rows.
+        self.inputs_embeds = (
+            torch.zeros(
+                self.max_num_tokens, self.hidden_size, dtype=self.dtype, device=device
+            )
+            if self.topk_carry is not None
+            else None
+        )
 
     @property
     def attn_vllm_config(self) -> VllmConfig:
@@ -374,12 +386,35 @@ class DFlashSpeculator(DraftModelSpeculator):
             batch_descriptor=batch_descriptor,
             is_padding=self.input_buffers.is_padding[:num_tokens],
         ):
+            embeds = self.inputs_embeds
             last_hidden_states = self.model(
                 input_ids=self.input_buffers.input_ids[:num_tokens],
                 positions=self.input_buffers.positions[:num_tokens],
-                inputs_embeds=None,
+                inputs_embeds=None if embeds is None else embeds[:num_tokens],
             )
         return last_hidden_states
+
+    def _prepare_carry_embeds(
+        self,
+        num_reqs: int,
+        num_tokens_padded: int,
+        input_batch: InputBatch,
+        num_rejected: torch.Tensor,
+    ) -> None:
+        """The block's input: the pending token, then for each draft position
+        the verifier's top-k distribution there (`spec_decode/carry.py`), or the
+        mask token."""
+        assert self.topk_carry is not None and self.inputs_embeds is not None
+        embeds = self.inputs_embeds[:num_tokens_padded]
+        embed = self.model.embed_input_ids
+        embeds.copy_(embed(self.input_buffers.input_ids[:num_tokens_padded]))
+        token_ids, probs, is_carry = self.topk_carry.block_rows(
+            input_batch.cu_num_logits[1 : num_reqs + 1], num_rejected[:num_reqs]
+        )
+        block_embeds = embeds[: num_reqs * self.num_query_per_req]
+        block_embeds = block_embeds.view(num_reqs, self.num_query_per_req, -1)
+        gate = getattr(self.model.model, "carry_gate", None)
+        blend_carry(block_embeds, embed, token_ids, probs, is_carry, gate)
 
     def _generate_draft(
         self,
@@ -634,6 +669,10 @@ class DFlashSpeculator(DraftModelSpeculator):
         num_tokens_across_dp = (
             batch_sync.num_tokens_across_dp if batch_sync is not None else None
         )
+        if self.topk_carry is not None:
+            self._prepare_carry_embeds(
+                num_reqs, num_tokens_padded, input_batch, num_rejected
+            )
 
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
             assert batch_desc.num_reqs is not None
@@ -1050,4 +1089,26 @@ def prepare_dflash_inputs(
         CP_INTERLEAVE=cp_interleave,
         BLOCK_SIZE=BLOCK_SIZE,
         NUM_PAD_PROGRAMS=_NUM_PAD_PROGRAMS,
+    )
+
+
+def make_dflash_carry(
+    speculator: DFlashSpeculator, vllm_config: VllmConfig, device: torch.device
+) -> TopKCarry | None:
+    """The drafter's carry (`carry_top_k` of its `dflash_config`, overridden by
+    VLLM_DFLASH_CARRY_TOP_K), or None without one."""
+    hf_config = speculator.draft_model_config.hf_config
+    top_k = (getattr(hf_config, "dflash_config", None) or {}).get("carry_top_k", 0)
+    top_k = int(os.environ.get("VLLM_DFLASH_CARRY_TOP_K", top_k))
+    if top_k == 0:
+        return None
+    logger.info("%s carries the verifier's top %d", speculator._speculator_name, top_k)
+    return TopKCarry(
+        top_k,
+        speculator.parallel_drafting_token_id,
+        True,
+        speculator.max_num_reqs,
+        speculator.num_speculative_steps,
+        vllm_config.scheduler_config.max_num_batched_tokens,
+        device,
     )

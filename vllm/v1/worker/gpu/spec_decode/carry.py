@@ -18,6 +18,9 @@ from collections.abc import Callable
 
 import torch
 
+# The carry gate's parameter scale, as speculators trains it.
+CARRY_GATE_SCALE = 100.0
+
 
 class TopKCarry:
     """An add-on of a model state: the verifier's top k of each logits row
@@ -107,10 +110,16 @@ def blend_carry(
     probs: torch.Tensor,
     # [num_reqs, num_steps]
     is_carry: torch.Tensor,
+    # [hidden_size]: the drafter's learned carry gate, if it has one
+    gate: torch.Tensor | None = None,
 ) -> None:
     """Replace the carry rows of each block with the probability-weighted
-    embedding of their carried tokens. Row 0, the pending token, is kept."""
+    embedding of their carried tokens (with a gate: mask + gate * (carry -
+    mask)). Row 0, the pending token, is kept."""
     candidates = embed(token_ids)
     soft = (candidates * probs.to(candidates.dtype).unsqueeze(-1)).sum(dim=-2)
     draft_rows = block_embeds[:, 1:]
+    if gate is not None:
+        gate = (CARRY_GATE_SCALE * gate).to(soft.dtype)
+        soft = draft_rows + gate * (soft - draft_rows)
     draft_rows.copy_(torch.where(is_carry.unsqueeze(-1), soft, draft_rows))

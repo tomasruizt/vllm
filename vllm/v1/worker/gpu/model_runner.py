@@ -178,6 +178,7 @@ from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     maybe_create_adaptive_verification_manager,
     resolve_adaptive_cudagraph_mode,
 )
+from vllm.v1.worker.gpu.spec_decode.carry_log import make_carry_logger
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
     set_eagle3_aux_hidden_state_layers,
 )
@@ -319,11 +320,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Speculative decoding.
         self.speculator = None
+        self.carry_logger = None
         self.use_aux_hidden_state_outputs = False
         if self.speculative_config is not None:
             if self.is_last_pp_rank:
                 self.speculator = init_speculator(
                     self.vllm_config, self.device, self.req_states
+                )
+                self.carry_logger = make_carry_logger(
+                    self.vllm_config,
+                    getattr(self.speculator, "parallel_drafting_token_id", None),
+                    self.device,
                 )
 
             self.use_aux_hidden_state_outputs = (
@@ -1766,6 +1773,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         else:
             sample_hidden_states = hidden_states[input_batch.logits_indices]
             logits = self.model_state.compute_sample_logits(sample_hidden_states)
+            if self.carry_logger is not None:
+                self.carry_logger.observe(logits)
+            if (carry := getattr(self.speculator, "topk_carry", None)) is not None:
+                carry.observe(logits)
 
         if self.masked_token_ids is not None:
             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
@@ -2464,6 +2475,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if num_spec_tokens < self.num_speculative_steps:
                 draft_tokens[:, num_spec_tokens:] = -1
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
+            if self.carry_logger is not None:
+                self.carry_logger.log(input_batch, num_rejected, draft_tokens)
             if self.adaptive_verification is not None:
                 self.adaptive_verification.record_confidences(
                     self.speculator.draft_token_confidence_probs, input_batch

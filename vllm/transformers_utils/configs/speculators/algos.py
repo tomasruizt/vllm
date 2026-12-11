@@ -87,11 +87,14 @@ def update_dflash(config_dict: dict, pre_trained_config: dict) -> None:
         "mask_token_id": config_dict["mask_token_id"],
         "target_layer_ids": [i - 1 for i in aux_layer_ids],
         "sample_from_anchor": config_dict.get("sample_from_anchor", False),
+        "carry_top_k": config_dict.get("carry_top_k", 0),
+        "carry_gate": config_dict.get("carry_gate", False),
     }
-    # Enable causal masking in SWA for vllm-project/speculators models
-    pre_trained_config["dflash_config"]["causal"] = not config_dict.get(
-        "sliding_window_non_causal", True
-    )
+    # vllm-project/speculators trains SWA layers causal unless
+    # sliding_window_non_causal, and full-attention layers non-causal: the
+    # per-layer default. Only the all-non-causal case needs an override.
+    if config_dict.get("sliding_window_non_causal", False):
+        pre_trained_config["dflash_config"]["causal"] = False
 
 
 @register_speculator("dflash2")

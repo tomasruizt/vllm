@@ -503,6 +503,12 @@ class DFlashQwen3Model(nn.Module):
             requires_grad=False,
         )
         self.has_separate_mask_embedding = False
+        # The carry's learned gate, if trained with one (`spec_decode/carry.py`).
+        if drafter_config.get("carry_gate", False):
+            self.carry_gate = nn.Parameter(
+                torch.zeros(self.config.hidden_size, dtype=torch.float32),
+                requires_grad=False,
+            )
 
         self.layers = nn.ModuleList(
             [
