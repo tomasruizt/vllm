@@ -253,18 +253,20 @@ class GatedResidual(HyperConnectionBase):
 
 
 _AUX_HIDDEN_STATE_SOURCES = ("hc_mean", "hc_mix")
+_AUX_HIDDEN_STATE_METHODS = ("dflash", "dspark", "extract_hidden_states")
 
 
 def resolve_aux_hidden_state_source(spec_config: object | None) -> str:
     """Validate and return the Qwen4Exp aux hidden-state tap ('hc_mean' or 'hc_mix')."""
-    if getattr(spec_config, "method", None) not in ("dflash", "dspark"):
+    method = getattr(spec_config, "method", None)
+    if method not in _AUX_HIDDEN_STATE_METHODS:
         return "hc_mean"
     draft_model_config = getattr(spec_config, "draft_model_config", None)
     draft_hf_cfg = getattr(draft_model_config, "hf_config", None)
     aux_source = getattr(draft_hf_cfg, "aux_hidden_state", None)
     if aux_source is None or aux_source == "":
         raise ValueError(
-            "Qwen4Exp speculative decoding with DFlash/DSpark requires the "
+            f"Qwen4Exp speculative decoding with {method} requires the "
             "draft config to set `aux_hidden_state` ('hc_mean' or 'hc_mix'). "
             "For checkpoints that omit this field, pass "
             '`--hf-overrides \'{"aux_hidden_state": "hc_mean"}\'` or '

@@ -598,6 +598,7 @@ steps:
       tests/models/qwen4_exp/test_qsa_prepare.py
       tests/models/qwen4_exp/test_qsa_reference.py
     - pytest -v -s tests/models/qwen4_exp/test_ple.py
+    - pytest -v -s tests/models/qwen4_exp/test_aux_hidden_states.py
   mirror:
     amd:
       automatic_shard: true
@@ -614,6 +615,7 @@ steps:
       # PLE and QSA import conflicting HC registrations in a shared process.
       - pytest -v -s tests/models/qwen4_exp/test_ple.py
       - pytest -v -s tests/models/qwen4_exp/test_qsa_reference.py
+      - pytest -v -s tests/models/qwen4_exp/test_aux_hidden_states.py
 
 - label: ":nvidia: (B200) Qwen4 Exp Kernels"
   key: qwen4-exp-kernels-b200
